@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -142,6 +143,61 @@ def _select_local_bundles(outputs_dir: Path, scope: str, delivery_name: str, sou
     return items
 
 
+def _list_remote_file_sizes(api, repo_id: str, token: str) -> dict[str, int]:
+    """递归列出魔搭数据集当前已有文件及字节大小，供断点续传自动跳过。"""
+    existing: dict[str, int] = {}
+    page = 1
+    while True:
+        batch = api.get_dataset_files(repo_id, recursive=True, page_number=page, page_size=100, token=token)
+        if not batch:
+            break
+        for item in batch:
+            p = item.get("Path") or ""
+            sz = int(item.get("Size") or 0)
+            if p:
+                existing[p] = sz
+        if len(batch) < 100:
+            break
+        page += 1
+    return existing
+
+
+def _upload_file_with_retry(
+    api,
+    *,
+    repo_id: str,
+    local_path: Path,
+    remote_path: str,
+    commit_message: str,
+    token: str,
+    retries: int = 4,
+) -> None:
+    """带指数退避自动重试的单文件上传（断连重试时魔搭按 SHA-256 自动秒复用已传 LFS 块）。"""
+    last_err: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            api.upload_file(
+                repo_id=repo_id,
+                repo_type="dataset",
+                path_or_fileobj=str(local_path),
+                path_in_repo=remote_path,
+                commit_message=commit_message,
+                token=token,
+            )
+            return
+        except Exception as exc:
+            last_err = exc
+            if attempt >= retries:
+                break
+            wait_s = min(60, 5 * (2 ** (attempt - 1)))
+            print(
+                f"[ModelScope] 上传 {remote_path} 第 {attempt}/{retries} 次遇到波动：{exc}，{wait_s}s 后自动重试...",
+                flush=True,
+            )
+            time.sleep(wait_s)
+    raise RuntimeError(f"上传 {remote_path} 连续 {retries} 次失败：{last_err}") from last_err
+
+
 def cmd_upload(args: argparse.Namespace) -> int:
     bundles = _select_local_bundles(args.outputs_dir, args.scope, args.delivery_zip, args.source_zip)
     plan: list[dict] = []
@@ -150,7 +206,22 @@ def cmd_upload(args: argparse.Namespace) -> int:
     for group, zip_path in bundles:
         print(f"[ModelScope] 计算 SHA-256：{zip_path.name} ({zip_path.stat().st_size / 1048576:.1f} MB)...", flush=True)
         digest = sha256_file(zip_path)
-        upload_files = [zip_path] if args.dry_run else split_file_if_needed(zip_path, part_work_dir, max_part_mb=args.max_part_mb)
+        if args.dry_run:
+            # dry-run 仅预估分片路径，不落盘切分
+            part_bytes = args.max_part_mb * 1024 * 1024 if args.max_part_mb > 0 else 0
+            if part_bytes and zip_path.stat().st_size > part_bytes:
+                n_parts = (zip_path.stat().st_size + part_bytes - 1) // part_bytes
+                upload_files = [part_work_dir / f"{zip_path.name}.part{i:03d}" for i in range(1, n_parts + 1)]
+            else:
+                upload_files = [zip_path]
+        else:
+            # 断点续传：若已有分片总字节与源文件一致，直接复用避免重复切分
+            existing_parts = sorted(part_work_dir.glob(f"{zip_path.name}.part[0-9][0-9][0-9]")) if part_work_dir.exists() else []
+            if args.max_part_mb > 0 and existing_parts and sum(p.stat().st_size for p in existing_parts) == zip_path.stat().st_size:
+                upload_files = existing_parts
+                print(f"[ModelScope] 复用已有 {len(upload_files)} 个本地分片：{zip_path.name}", flush=True)
+            else:
+                upload_files = split_file_if_needed(zip_path, part_work_dir, max_part_mb=args.max_part_mb)
         remote_prefix = "delivery" if group == "delivery" else "source"
         remote_paths = [f"{remote_prefix}/{f.name}" for f in upload_files]
         plan.append({
@@ -163,16 +234,19 @@ def cmd_upload(args: argparse.Namespace) -> int:
             "remote_files": remote_paths,
         })
 
-    manifest = {
-        "schema_version": 1,
-        "generated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "repo_id": args.repo_id,
-        "visibility": "public" if args.allow_public else "private",
-        "bundles": [
-            {k: v for k, v in item.items() if k != "local_files"}
-            for item in plan
-        ],
-    }
+    def _build_manifest(completed_items: list[dict]) -> dict:
+        return {
+            "schema_version": 1,
+            "generated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "repo_id": args.repo_id,
+            "visibility": "public" if args.allow_public else "private",
+            "bundles": [
+                {k: v for k, v in item.items() if k != "local_files"}
+                for item in completed_items
+            ],
+        }
+
+    manifest = _build_manifest(plan)
 
     if args.dry_run:
         print(json.dumps({"dry_run": True, "token_configured": bool(_resolve_modelscope_token(args.token)), "manifest": manifest}, ensure_ascii=False, indent=2))
@@ -207,30 +281,46 @@ def cmd_upload(args: argparse.Namespace) -> int:
         token=token,
     )
 
+    remote_existing = _list_remote_file_sizes(api, args.repo_id, token)
+    print(f"[ModelScope] 远端已有 {len(remote_existing)} 个文件（支持断点跳过已完成分片）。", flush=True)
+
+    completed_bundles: list[dict] = []
+    manifest_local = args.outputs_dir / MANIFEST_NAME
     for item in plan:
-        for local_str, remote_path in zip(item["local_files"], item["remote_files"]):
+        total_parts = len(item["local_files"])
+        for idx, (local_str, remote_path) in enumerate(zip(item["local_files"], item["remote_files"]), 1):
             lp = Path(local_str)
-            print(f"[ModelScope] 正在上传 {lp.name} ({lp.stat().st_size / 1048576:.1f} MB) -> {remote_path} ...", flush=True)
-            api.upload_file(
+            local_sz = lp.stat().st_size
+            if remote_existing.get(remote_path) == local_sz:
+                print(f"[ModelScope] [{item['group']} {idx}/{total_parts}] 跳过已上传：{remote_path} ({local_sz / 1048576:.1f} MB)", flush=True)
+                continue
+            print(f"[ModelScope] [{item['group']} {idx}/{total_parts}] 正在上传 {lp.name} ({local_sz / 1048576:.1f} MB) -> {remote_path} ...", flush=True)
+            _upload_file_with_retry(
+                api,
                 repo_id=args.repo_id,
-                repo_type="dataset",
-                path_or_fileobj=str(lp),
-                path_in_repo=remote_path,
+                local_path=lp,
+                remote_path=remote_path,
                 commit_message=f"Upload {remote_path}",
                 token=token,
+                retries=args.retries,
             )
+            remote_existing[remote_path] = local_sz
 
-    manifest_local = args.outputs_dir / MANIFEST_NAME
-    manifest_local.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
-    print(f"[ModelScope] 上传清单文件 {MANIFEST_NAME}...", flush=True)
-    api.upload_file(
-        repo_id=args.repo_id,
-        repo_type="dataset",
-        path_or_fileobj=str(manifest_local),
-        path_in_repo=MANIFEST_NAME,
-        commit_message="Update bundle SHA-256 manifest",
-        token=token,
-    )
+        # 每完成一个包立即刷新远端清单，确保 delivery 先行可用
+        completed_bundles.append(item)
+        cur_manifest = _build_manifest(completed_bundles)
+        manifest_local.write_text(json.dumps(cur_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+        print(f"[ModelScope] 包 `{item['group']}` 全部就绪，更新清单 {MANIFEST_NAME}...", flush=True)
+        _upload_file_with_retry(
+            api,
+            repo_id=args.repo_id,
+            local_path=manifest_local,
+            remote_path=MANIFEST_NAME,
+            commit_message=f"Update manifest after {item['group']} upload",
+            token=token,
+            retries=args.retries,
+        )
+
     print(f"[ModelScope] 全部上传完成！访问地址：https://modelscope.cn/datasets/{args.repo_id}", flush=True)
     return 0
 
@@ -321,7 +411,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--outputs-dir", type=Path, default=DEFAULT_OUTPUTS_DIR, help="本地压缩包目录（默认 outputs/）")
     p_up.add_argument("--delivery-zip", default=DEFAULT_DELIVERY_ZIP, help="交付包压缩文件名")
     p_up.add_argument("--source-zip", default=DEFAULT_SOURCE_ZIP, help="原件与缓存压缩文件名")
-    p_up.add_argument("--max-part-mb", type=int, default=0, help="若网络不稳定需分片上传，可设为例如 1900（单位 MiB，0 表示整包分块直传）")
+    p_up.add_argument("--max-part-mb", type=int, default=180, help="单分片上限 MiB（默认 180 MiB 规避网关单次 PUT 超时与 5 GB 上限；设 0 表示整包直传）")
+    p_up.add_argument("--retries", type=int, default=4, help="单片上传失败后的最大重试次数（默认 4）")
     p_up.add_argument("--allow-public", action="store_true", help="显式设为公开仓库（默认严格 PRIVATE 私有）")
     p_up.add_argument("--token", default="", help="可选临时令牌（默认自动读取环境变量 / .env 中的 MODELSCOPE_API_TOKEN）")
     p_up.add_argument("--dry-run", action="store_true", help="仅预演上传计划与 SHA-256，不发起网络请求")
