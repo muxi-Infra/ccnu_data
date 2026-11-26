@@ -49,14 +49,14 @@ uv sync --extra topics
 ```powershell
 # 1. 在 .env 中填入 MODELSCOPE_API_TOKEN=...（获取地址：https://modelscope.cn/my/myaccesstoken）
 
-# 2. 维护者一键上传（默认创建私有数据集，自动算 SHA-256 并写入清单；网络不稳可加 --max-part-mb 1900）
-uv run --extra hub python -X utf8 tools\ccnu_kb_modelscope.py upload --repo-id <你的命名空间>/ccnu-kb-data --scope all
+# 2. 维护者一键上传（默认创建私有数据集，自动算 SHA-256 并写入清单；默认 180 MiB 分片断点续传）
+uv run --extra hub python -X utf8 tools\ccnu_kb_modelscope.py upload --repo-id sunjunnan112/ccnudata --scope all
 
-# 3. 下游存储/检索队友一键拉取并解压交付包（仅下 341 MB，自动校验 SHA-256 并修正本机 LATEST.json 路径）
-uv run --extra hub python -X utf8 tools\ccnu_kb_modelscope.py download --repo-id <你的命名空间>/ccnu-kb-data --scope delivery --extract
+# 3. 下游存储/检索队友一键拉取并解压交付包（仅下 341 MB，自动合并校验 SHA-256 并修正本机 LATEST.json 路径）
+uv run --extra hub python -X utf8 tools\ccnu_kb_modelscope.py download --repo-id sunjunnan112/ccnudata --scope delivery --extract
 
 # 4. 需查看原版 PDF/Word/HTML 或零成本复跑全流水线时，拉取全量包（含 pilot.sqlite3 与 M2/OCR 缓存）
-uv run --extra hub python -X utf8 tools\ccnu_kb_modelscope.py download --repo-id <你的命名空间>/ccnu-kb-data --scope all --extract
+uv run --extra hub python -X utf8 tools\ccnu_kb_modelscope.py download --repo-id sunjunnan112/ccnudata --scope all --extract
 ```
 
 ### 2. 配置密钥（推荐写入 `.env` 或临时环境变量，勿写入代码）
