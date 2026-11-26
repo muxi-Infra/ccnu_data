@@ -29,45 +29,54 @@ pilot.sqlite3 (ccnu_web_pilot.py 采集入库)
 
 ---
 
-## 二、快速上手（一键运行）
+## 二、快速上手（uv 依赖管理 + 一键运行）
 
-### 1. 配置密钥（推荐写入 `.env` 或临时环境变量，勿写入代码）
+### 1. 安装依赖（统一使用 `uv` 管理 Python 虚拟环境与锁文件）
+```powershell
+# 安装核心运行依赖（数据层流水线、附件解析、扫描 PDF 渲染与云端 OCR）
+uv sync
+
+# 若还需运行旧版主题聚类脚本（tools/ccnu_web_topics.py），附带安装 topics 扩展组：
+uv sync --extra topics
+```
+
+### 2. 配置密钥（推荐写入 `.env` 或临时环境变量，勿写入代码）
 ```powershell
 Copy-Item .env.example .env
 # 在 .env 中填入 DASHSCOPE_API_KEY=...，或在当前终端设置：
 $env:DASHSCOPE_API_KEY = "你的百炼APIKey"
 ```
 
-### 2. 一键全流程自动化运行
-> 提示：若开启 Stage 0.5 扫描 PDF 渲染 OCR（`enable_attachment_rescue: true`），请使用项目虚拟环境 `.venv\Scripts\python.exe`（已安装 `pymupdf`）；纯文本阶段可直接使用 `py -3`。
+### 3. 一键全流程自动化运行
+> 提示：使用 `uv run` 会自动激活受 `pyproject.toml` 与 `uv.lock` 锁定的项目 `.venv`（含 `pymupdf` 等全部依赖），无需手动激活虚拟环境。
 
 ```powershell
 # 校验配置与 .env 密钥加载（不执行写入，绝不打印密钥值）
-.venv\Scripts\python.exe -X utf8 tools\ccnu_kb_pipeline.py run --config configs\kb_pipeline.json --dry-run
+uv run python -X utf8 tools\ccnu_kb_pipeline.py run --config configs\kb_pipeline.json --dry-run
 
 # 标准增量构建（读取最新 SQLite -> 快照 -> 初筛 -> 附件补救/OCR -> M1 -> 增量 M2 -> M3 验收发布）
-.venv\Scripts\python.exe -X utf8 -u tools\ccnu_kb_pipeline.py run --config configs\kb_pipeline.json
+uv run python -X utf8 -u tools\ccnu_kb_pipeline.py run --config configs\kb_pipeline.json
 
 # 若后台正在运行 ccnu_web_pilot.py 采集，自动等待采集结束后无缝开跑
-.venv\Scripts\python.exe -X utf8 -u tools\ccnu_kb_pipeline.py run --config configs\kb_pipeline.json --wait-for-crawl
+uv run python -X utf8 -u tools\ccnu_kb_pipeline.py run --config configs\kb_pipeline.json --wait-for-crawl
 
 # 定时任务全无人值守模式（先自动增量采附件，再跑全流水线）
-.venv\Scripts\python.exe -X utf8 -u tools\ccnu_kb_pipeline.py run --config configs\kb_pipeline.json --run-crawl
+uv run python -X utf8 -u tools\ccnu_kb_pipeline.py run --config configs\kb_pipeline.json --run-crawl
 
 # 断点续跑某次未完成的发布
-.venv\Scripts\python.exe -X utf8 -u tools\ccnu_kb_pipeline.py run --resume data\ccnu_kb\releases\kb-20261126-v2-ocr
+uv run python -X utf8 -u tools\ccnu_kb_pipeline.py run --resume data\ccnu_kb\releases\kb-20261126-v2-ocr
 ```
 
-### 3. 状态查看、独立校验与队友离线打分
+### 4. 状态查看、独立校验与队友离线打分
 ```powershell
 # 查看当前最新发布版本 (LATEST.json) 与后台采集状态
-py -3 -X utf8 tools\ccnu_kb_pipeline.py status
+uv run python -X utf8 tools\ccnu_kb_pipeline.py status
 
 # 校验任意交付包的 SHA-256、计数、切块上限与覆盖率
-py -3 -X utf8 tools\ccnu_kb_pipeline.py verify --delivery data\ccnu_kb\releases\<run-id>\05_delivery
+uv run python -X utf8 tools\ccnu_kb_pipeline.py verify --delivery data\ccnu_kb\releases\<run-id>\05_delivery
 
 # 存储/检索队友提交 Top-5 预测结果，一键计算 Recall@5 / 版本时效 / 隔离零泄漏率
-py -3 -X utf8 tools\ccnu_kb_pipeline.py eval-score --benchmark <delivery>\eval\golden_benchmark.jsonl --predictions preds.jsonl -k 5
+uv run python -X utf8 tools\ccnu_kb_pipeline.py eval-score --benchmark <delivery>\eval\golden_benchmark.jsonl --predictions preds.jsonl -k 5
 ```
 
 ---
@@ -98,7 +107,7 @@ py -3 -X utf8 tools\ccnu_kb_pipeline.py eval-score --benchmark <delivery>\eval\g
 - `tools/ccnu_web_pilot.py`、`tools/ccnu_pilot/`：官网网页与附件采集模块
 - `tools/ccnu_quality_filter.py`、`tools/ccnu_build_kb_m1.py`、`tools/ccnu_enrich_kb_m2.py`、`tools/ccnu_bailian_batch.py`：各单步向后兼容 CLI
 
-运行全部自动化单元测试：
+运行数据层自动化单元测试：
 ```powershell
-py -3 -X utf8 -m unittest discover -s tests -v
+uv run python -X utf8 -m unittest tests/test_ccnu_kb_pipeline.py tests/test_ccnu_kb_rescue.py tests/test_ccnu_kb_m2.py tests/test_ccnu_kb_m1.py tests/test_ccnu_quality_filter.py -v
 ```
