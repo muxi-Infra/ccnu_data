@@ -16,6 +16,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+hub = [
+    "modelscope>=1.40,<2",
+]
 topics = [
     "joblib>=1.4,<2",
     "numpy>=2.0,<3",

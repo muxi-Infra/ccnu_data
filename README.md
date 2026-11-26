@@ -36,8 +36,27 @@ pilot.sqlite3 (ccnu_web_pilot.py 采集入库)
 # 安装核心运行依赖（数据层流水线、附件解析、扫描 PDF 渲染与云端 OCR）
 uv sync
 
+# 若需上传/拉取魔搭（ModelScope）私有数据集，安装 hub 扩展组：
+uv sync --extra hub
+
 # 若还需运行旧版主题聚类脚本（tools/ccnu_web_topics.py），附带安装 topics 扩展组：
 uv sync --extra topics
+```
+
+### 1.5 数据包分发与拉取（魔搭社区 ModelScope 私有数据集）
+> 大体积数据包（341 MB 交付包 / 5.79 GB 原件与缓存包）**不进入 Git 仓库**，统一托管在魔搭社区 **私有数据集（PRIVATE）**，国内满速下载且不占飞书云盘额度。
+
+```powershell
+# 1. 在 .env 中填入 MODELSCOPE_API_TOKEN=...（获取地址：https://modelscope.cn/my/myaccesstoken）
+
+# 2. 维护者一键上传（默认创建私有数据集，自动算 SHA-256 并写入清单；网络不稳可加 --max-part-mb 1900）
+uv run --extra hub python -X utf8 tools\ccnu_kb_modelscope.py upload --repo-id <你的命名空间>/ccnu-kb-data --scope all
+
+# 3. 下游存储/检索队友一键拉取并解压交付包（仅下 341 MB，自动校验 SHA-256 并修正本机 LATEST.json 路径）
+uv run --extra hub python -X utf8 tools\ccnu_kb_modelscope.py download --repo-id <你的命名空间>/ccnu-kb-data --scope delivery --extract
+
+# 4. 需查看原版 PDF/Word/HTML 或零成本复跑全流水线时，拉取全量包（含 pilot.sqlite3 与 M2/OCR 缓存）
+uv run --extra hub python -X utf8 tools\ccnu_kb_modelscope.py download --repo-id <你的命名空间>/ccnu-kb-data --scope all --extract
 ```
 
 ### 2. 配置密钥（推荐写入 `.env` 或临时环境变量，勿写入代码）
